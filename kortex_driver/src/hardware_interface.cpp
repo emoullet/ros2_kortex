@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "kortex_driver/hardware_interface.hpp"
+#include "velocity_mode.hpp"
 #include "kortex_driver/kortex_math_util.hpp"
 
 #include "hardware_interface/types/hardware_interface_type_values.hpp"
@@ -46,11 +47,15 @@ namespace kortex_driver
 KortexMultiInterfaceHardware::KortexMultiInterfaceHardware()
 : router_tcp_{
     &transport_tcp_,
-    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
+    [this](k_api::KError err) {
+      if (!velocity_profile_) { cout << "_________ callback error _________" << err.toString(); }
+    }},
   session_manager_{&router_tcp_},
   router_udp_realtime_{
     &transport_udp_realtime_,
-    [](k_api::KError err) { cout << "_________ callback error _________" << err.toString(); }},
+    [this](k_api::KError err) {
+      if (!velocity_profile_) { cout << "_________ callback error _________" << err.toString(); }
+    }},
   session_manager_real_time_{&router_udp_realtime_},
   k_api_twist_(nullptr),
   base_{&router_tcp_},
@@ -94,6 +99,19 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
   }
 
   info_ = params.hardware_info;
+  const auto gripper_bus = info_.hardware_parameters.find("use_internal_bus_gripper_comm");
+  use_internal_bus_gripper_comm_ = gripper_bus != info_.hardware_parameters.end() &&
+    (gripper_bus->second == "true" || gripper_bus->second == "True");
+  const auto profile = info_.hardware_parameters.find("arm_command_mode");
+  if (profile != info_.hardware_parameters.end() && profile->second != "position") {
+    if (profile->second != "velocity") {
+      RCLCPP_ERROR(LOGGER, "Unknown Kinova arm_command_mode");
+      return CallbackReturn::ERROR;
+    }
+    velocity_profile_ = true;
+    return configureVelocity();
+  }
+
   // The robot's IP address.
   std::string robot_ip = info_.hardware_parameters["robot_ip"];
   if (robot_ip.empty())
@@ -279,11 +297,8 @@ CallbackReturn KortexMultiInterfaceHardware::on_init(
     }
   }
 
-  if (
-    (info_.hardware_parameters["use_internal_bus_gripper_comm"] == "true") ||
-    (info_.hardware_parameters["use_internal_bus_gripper_comm"] == "True"))
+  if (use_internal_bus_gripper_comm_)
   {
-    use_internal_bus_gripper_comm_ = true;
     RCLCPP_INFO(LOGGER, "Using internal bus communication for gripper!");
   }
 
@@ -323,6 +338,11 @@ KortexMultiInterfaceHardware::export_state_interfaces()
       arm_joint_names[i], hardware_interface::HW_IF_EFFORT, &arm_efforts_[i]));
   }
 
+  if (velocity_profile_) {
+    state_interfaces.emplace_back("kinova_velocity", "ready", &velocity_ready_);
+    return state_interfaces;
+  }
+
   // state interface which reports if robot is faulted
   state_interfaces.emplace_back(
     hardware_interface::StateInterface("reset_fault", "internal_fault", &in_fault_));
@@ -343,6 +363,9 @@ KortexMultiInterfaceHardware::export_command_interfaces()
       command_interfaces.emplace_back(hardware_interface::CommandInterface(
         info_.joints[i].name, hardware_interface::HW_IF_POSITION, &gripper_command_position_));
 
+      if (velocity_profile_) {
+        continue;
+      }
       command_interfaces.emplace_back(hardware_interface::CommandInterface(
         info_.joints[i].name, "set_gripper_max_velocity", &gripper_speed_command_));
       gripper_speed_command_ = gripper_command_max_velocity_;
@@ -354,6 +377,14 @@ KortexMultiInterfaceHardware::export_command_interfaces()
     {
       arm_joint_names.emplace_back(info_.joints[i].name);
     }
+  }
+  if (velocity_profile_) {
+    for (std::size_t i = 0; i < arm_joint_names.size(); ++i) {
+      command_interfaces.emplace_back(arm_joint_names[i], hardware_interface::HW_IF_VELOCITY,
+        &arm_commands_velocities_[i]);
+    }
+    command_interfaces.emplace_back("kinova_velocity", "result_sequence", &velocity_sequence_);
+    return command_interfaces;
   }
   for (std::size_t i = 0; i < arm_joint_names.size(); i++)
   {
@@ -394,6 +425,9 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
   const std::vector<std::string> & start_interfaces,
   const std::vector<std::string> & stop_interfaces)
 {
+  if (velocity_profile_) {
+    return checkVelocitySwitch(start_interfaces, stop_interfaces);
+  }
   hardware_interface::return_type ret_val = hardware_interface::return_type::OK;
 
   // reset auxiliary switching booleans
@@ -584,15 +618,18 @@ return_type KortexMultiInterfaceHardware::prepare_command_mode_switch(
 }
 
 return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
-  const vector<std::string> & /*start_interfaces*/, const vector<std::string> & /*stop_interfaces*/)
+  const vector<std::string> & start_interfaces, const vector<std::string> & stop_interfaces)
 {
+  if (velocity_profile_) {
+    return switchVelocity(start_interfaces, stop_interfaces);
+  }
   hardware_interface::return_type ret_val = hardware_interface::return_type::OK;
 
   if (stop_joint_based_controller_)
   {
     joint_based_controller_running_ = false;
     arm_commands_positions_ = arm_positions_;
-    arm_commands_velocities_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
   }
   if (stop_twist_controller_)
   {
@@ -616,7 +653,7 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
     arm_mode_ = k_api::Base::ServoingMode::LOW_LEVEL_SERVOING;
     twist_controller_running_ = false;
     arm_commands_positions_ = arm_positions_;
-    arm_commands_velocities_ = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    std::fill(arm_commands_velocities_.begin(), arm_commands_velocities_.end(), 0.0);
     joint_based_controller_running_ = true;
     // refresh feedback
     feedback_ = base_cyclic_.RefreshFeedback();
@@ -657,6 +694,9 @@ return_type KortexMultiInterfaceHardware::perform_command_mode_switch(
 CallbackReturn KortexMultiInterfaceHardware::on_activate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  if (velocity_profile_) {
+    return activateVelocity();
+  }
   RCLCPP_INFO(LOGGER, "Activating KortexMultiInterfaceHardware...");
   // first read
   auto base_feedback = base_cyclic_.RefreshFeedback();
@@ -724,6 +764,9 @@ CallbackReturn KortexMultiInterfaceHardware::on_activate(
 CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
   const rclcpp_lifecycle::State & /* previous_state */)
 {
+  if (velocity_profile_) {
+    return stopVelocity();
+  }
   RCLCPP_INFO(LOGGER, "Deactivating KortexMultiInterfaceHardware...");
 
   auto servoing_mode = k_api::Base::ServoingModeInformation();
@@ -741,10 +784,6 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
   router_udp_realtime_.SetActivationStatus(false);
   transport_udp_realtime_.disconnect();
 
-  // memory handling
-  delete k_api_twist_;
-  delete gripper_motor_command_;
-
   RCLCPP_INFO(LOGGER, "KortexMultiInterfaceHardware successfully deactivated!");
 
   return CallbackReturn::SUCCESS;
@@ -753,62 +792,75 @@ CallbackReturn KortexMultiInterfaceHardware::on_deactivate(
 return_type KortexMultiInterfaceHardware::read(
   const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
 {
-  if (first_pass_)
+  if (first_pass_ && !velocity_profile_)
   {
     first_pass_ = false;
     feedback_ = base_cyclic_.RefreshFeedback();
   }
 
+  if (velocity_profile_ && !velocity_mode_) {
+    return return_type::OK;
+  }
+  const auto & feedback = velocity_mode_ ? velocity_mode_->feedback() : feedback_;
+  velocity_ready_ = velocity_mode_ && velocity_mode_->ready() ? 1.0 : 0.0;
+
   // read if robot is faulted
-  in_fault_ = (feedback_.base().active_state() == Kinova::Api::Common::ArmState::ARMSTATE_IN_FAULT);
+  in_fault_ = (feedback.base().active_state() == Kinova::Api::Common::ArmState::ARMSTATE_IN_FAULT);
 
   // read gripper state
-  readGripperPosition();
+  readGripperPosition(feedback);
 
   for (std::size_t i = 0; i < actuator_count_; i++)
   {
     // read torque
-    arm_efforts_[i] = feedback_.actuators(i).torque();  // N*m
+    arm_efforts_[i] = feedback.actuators(i).torque();  // N*m
     // read velocity
-    arm_velocities_[i] = KortexMathUtil::toRad(feedback_.actuators(i).velocity());  // rad/sec
+    arm_velocities_[i] = KortexMathUtil::toRad(feedback.actuators(i).velocity());  // rad/sec
     // read position
     num_turns_tmp_ = 0;
     arm_positions_[i] = KortexMathUtil::wrapRadiansFromMinusPiToPi(
-      KortexMathUtil::toRad(feedback_.actuators(i).position()),
+      KortexMathUtil::toRad(feedback.actuators(i).position()),
       num_turns_tmp_);  // rad
 
-    in_fault_ += (feedback_.actuators(i).fault_bank_a() + feedback_.actuators(i).fault_bank_b());
+    in_fault_ += (feedback.actuators(i).fault_bank_a() + feedback.actuators(i).fault_bank_b());
 
     // TODO(livanov93): separate warnings into another variable to expose it via fault controller
-    //       feedback_.actuators(i).warning_bank_a() + feedback_.actuators(i).warning_bank_b());
+    //       feedback.actuators(i).warning_bank_a() + feedback.actuators(i).warning_bank_b());
   }
 
   // add all base's faults and warnings into series
-  in_fault_ += (feedback_.base().fault_bank_a() + feedback_.base().fault_bank_b());
+  in_fault_ += (feedback.base().fault_bank_a() + feedback.base().fault_bank_b());
 
   // TODO(livanov93): separate warnings into another variable to expose it via fault controller
-  //     + feedback_.base().warning_bank_a() + feedback_.base().warning_bank_b());
+  //     + feedback.base().warning_bank_a() + feedback.base().warning_bank_b());
 
   // add mode that can't be easily reached
-  in_fault_ += (feedback_.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
+  in_fault_ += (feedback.base().active_state() == k_api::Common::ARMSTATE_SERVOING_READY);
 
   return return_type::OK;
 }
 
-void KortexMultiInterfaceHardware::readGripperPosition()
+void KortexMultiInterfaceHardware::readGripperPosition(const k_api::BaseCyclic::Feedback & feedback)
 {
   // max joint angle = 0.81 for robotiq_2f_85
   // TODO(anyone) read in as parameter from kortex_controllers.yaml
   if (use_internal_bus_gripper_comm_)
   {
     gripper_position_ =
-      feedback_.interconnect().gripper_feedback().motor()[0].position() / 100.0 * 0.81;  // rad
+      feedback.interconnect().gripper_feedback().motor()[0].position() / 100.0 * 0.81;  // rad
+    if (velocity_profile_) {
+      gripper_velocity_ =
+        feedback.interconnect().gripper_feedback().motor(0).velocity() / 100.0 * 0.81;
+    }
   }
 }
 
 return_type KortexMultiInterfaceHardware::write(
-  const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/)
+  const rclcpp::Time & /*time*/, const rclcpp::Duration & period)
 {
+  if (velocity_profile_) {
+    return writeVelocity(period.seconds());
+  }
   if (block_write)
   {
     feedback_ = base_cyclic_.RefreshFeedback();

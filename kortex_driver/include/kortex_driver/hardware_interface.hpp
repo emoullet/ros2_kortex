@@ -26,7 +26,9 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -64,6 +66,8 @@ namespace k_api = Kinova::Api;
 
 namespace kortex_driver
 {
+class VelocityMode;
+
 enum class StopStartInterface
 {
   NONE,
@@ -80,6 +84,7 @@ class KortexMultiInterfaceHardware : public hardware_interface::SystemInterface
 {
 public:
   KortexMultiInterfaceHardware();
+  ~KortexMultiInterfaceHardware() override;
 
   RCLCPP_SHARED_PTR_DEFINITIONS(KortexMultiInterfaceHardware);
 
@@ -107,6 +112,8 @@ public:
   KORTEX_DRIVER_PUBLIC
   CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) final;
 
+  CallbackReturn on_shutdown(const rclcpp_lifecycle::State & previous_state) override;
+
   KORTEX_DRIVER_PUBLIC
   return_type read(const rclcpp::Time & time, const rclcpp::Duration & period) final;
 
@@ -114,6 +121,30 @@ public:
   return_type write(const rclcpp::Time & time, const rclcpp::Duration & period) final;
 
 private:
+  bool velocity_profile_ = false;
+  std::unique_ptr<VelocityMode> velocity_mode_;
+  double velocity_ready_ = 0.0;
+  double velocity_sequence_ = std::numeric_limits<double>::quiet_NaN();
+  int velocity_udp_timeout_ms_ = 0;
+  std::chrono::milliseconds velocity_result_timeout_{0};
+  std::array<double, 7> velocity_limits_{};
+  std::vector<std::string> velocity_joint_interfaces_;
+  k_api::Session::CreateSessionInfo velocity_session_info_;
+  int velocity_tcp_port_ = 0;
+  int velocity_udp_port_ = 0;
+  bool velocity_tcp_session_open_ = false;
+  bool velocity_udp_session_open_ = false;
+
+  CallbackReturn configureVelocity();
+  CallbackReturn activateVelocity();
+  CallbackReturn stopVelocity();
+  void closeVelocitySessions();
+  return_type checkVelocitySwitch(
+    const std::vector<std::string> & start, const std::vector<std::string> & stop) const;
+  return_type switchVelocity(
+    const std::vector<std::string> & start, const std::vector<std::string> & stop);
+  return_type writeVelocity(double period);
+
   k_api::TransportClientTcp transport_tcp_;
   k_api::RouterClient router_tcp_;
   k_api::SessionManager session_manager_;
@@ -217,7 +248,7 @@ private:
   void sendGripperCommand(
     k_api::Base::ServoingMode arm_mode, double position, double velocity, double force);
 
-  void readGripperPosition();
+  void readGripperPosition(const k_api::BaseCyclic::Feedback & feedback);
 };
 
 }  // namespace kortex_driver

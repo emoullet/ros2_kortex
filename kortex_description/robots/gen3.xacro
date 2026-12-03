@@ -24,6 +24,14 @@
     <xacro:arg name="fake_sensor_commands" default="false" />
     <xacro:arg name="use_internal_bus_gripper_comm" default="false" />
     <xacro:arg name="use_external_cable" default="false" />
+    <xacro:arg name="arm_command_mode" default="position" />
+    <xacro:arg name="joint_velocity_limits_rad_s" default="" />
+    <xacro:arg name="qontrol_result_timeout_ms" default="" />
+    <xacro:arg name="cyclic_udp_timeout_ms" default="" />
+    <xacro:property name="arm_command_mode" value="$(arg arm_command_mode)" />
+    <xacro:property name="velocity_limits" value="$(arg joint_velocity_limits_rad_s)" />
+    <xacro:property name="result_timeout" value="$(arg qontrol_result_timeout_ms)" />
+    <xacro:property name="udp_timeout" value="$(arg cyclic_udp_timeout_ms)" />
 
     <xacro:include filename="$(find kortex_description)/robots/kortex_robot.xacro" />
     <!-- initial position for simulations (Mock Hardware, Gazebo) -->
@@ -54,6 +62,7 @@
         sim_gazebo="$(arg sim_gazebo)"
         sim_isaac="$(arg sim_isaac)"
         use_external_cable="$(arg use_external_cable)"
+        kinova_profile="${dict(mode=arm_command_mode, limits=velocity_limits, result_timeout=result_timeout, udp_timeout=udp_timeout)}"
         initial_positions="${xacro.load_yaml(initial_positions_file)}" >
         <origin xyz="0 0 0" rpy="0 0 0" />  <!-- position robot in the world -->
     </xacro:load_robot>
